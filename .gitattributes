@@ -1,0 +1,2 @@
+# Pliki VBA musza miec windowsowe konce linii (CRLF), inaczej import do Corela moze sie wysypac
+*.bas text eol=crlf
