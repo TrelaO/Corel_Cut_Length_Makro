@@ -15,6 +15,11 @@ Attribute VB_Name = "DlugoscLinii"
 '    - obiekty w grupach i w PowerClipach,
 '    - tekst (na chwile robi jego kopie zamieniona na krzywe,
 '      mierzy ja i usuwa - oryginalny tekst zostaje bez zmian).
+'
+'  Przebicia:
+'    - kazdy zamkniety kontur = 1 przebicie,
+'    - otwarte kawalki linii, ktore stykaja sie koncami, sa laczone
+'      w jeden kontur = 1 przebicie (np. obrys zlozony z wielu krzywych).
 '  Czego NIE liczy:
 '    - bitmap (zdjec), obiektow OLE i prowadnic,
 '    - zdublowanych linii (te same linie lezace jedna na drugiej) -
@@ -37,17 +42,30 @@ Private Const POMIJAJ_DUPLIKATY As Boolean = True
 ' liczba miejsc po przecinku w mm (1 = 0,1 mm, 2 = 0,01 mm)
 Private Const DOKLADNOSC_DUPLIKATOW As Integer = 1
 
+' Jak blisko musza byc konce dwoch linii, zeby uznac je za polaczone [mm]
+Private Const TOLERANCJA_LACZENIA_MM As Double = 0.05
+
 '------------------------------------------------------------------
 '  Liczniki wspolne dla calego makra (zerowane przy kazdym uruchomieniu)
 '------------------------------------------------------------------
 Private mLiczbaObiektow As Long      ' ile obiektow policzono
-Private mLiczbaPrzebic As Long       ' ile osobnych konturow = przebic
+Private mLiczbaPrzebic As Long       ' ile osobnych konturow = przebic (wynik)
+Private mLiczbaZamknietych As Long   ' ile zamknietych konturow
 Private mTekstyPoliczone As Long     ' ile tekstow policzono automatycznie
 Private mTekstyPominiete As Long     ' ile tekstow nie dalo sie policzyc
 Private mPominieteInne As Long       ' ile innych obiektow pominieto
 Private mDuplikaty As Long           ' ile zdublowanych linii pominieto
 Private mDuplikatyMm As Double       ' ich laczna dlugosc w mm
 Private mZnaneLinie As Object        ' "odciski" juz policzonych linii
+
+' Otwarte kawalki linii - do laczenia po koncach
+Private mOtwarteN As Long            ' ile otwartych kawalkow
+Private mStartX() As Double          ' poczatek kawalka
+Private mStartY() As Double
+Private mKoniecX() As Double         ' koniec kawalka
+Private mKoniecY() As Double
+Private mRodzic() As Long            ' do grupowania polaczonych kawalkow
+Private mSiatka As Object            ' szybkie wyszukiwanie bliskich koncow
 
 
 '==================================================================
@@ -87,6 +105,12 @@ Public Sub PoliczDlugoscLinii()
     mDuplikaty = 0
     mDuplikatyMm = 0
     Set mZnaneLinie = CreateObject("Scripting.Dictionary")
+    mLiczbaZamknietych = 0
+    mOtwarteN = 0
+    ReDim mStartX(0 To 255): ReDim mStartY(0 To 255)
+    ReDim mKoniecX(0 To 255): ReDim mKoniecY(0 To 255)
+    ReDim mRodzic(0 To 255)
+    Set mSiatka = CreateObject("Scripting.Dictionary")
 
     On Error GoTo ObslugaBledu
 
@@ -118,6 +142,8 @@ Public Sub PoliczDlugoscLinii()
         End Select
     End If
 
+    mLiczbaPrzebic = PoliczPrzebicia()
+
     ZakonczPorzadki dokument, grupaPolecen, poprzedniaJednostka, zaznaczenie
     grupaPolecen = False
     PokazWynik sumaMm, zakres
@@ -147,6 +173,7 @@ Private Sub ZakonczPorzadki(ByVal dokument As Document, ByVal grupaPolecen As Bo
         dokument.ClearSelection
     End If
     Set mZnaneLinie = Nothing
+    Set mSiatka = Nothing
 End Sub
 
 
@@ -273,8 +300,8 @@ Private Function DlugoscKrzywej(ByVal obiekt As Shape) As Double
             mDuplikatyMm = mDuplikatyMm + dlugoscKonturu
         Else
             dlugosc = dlugosc + dlugoscKonturu
-            ' kazdy osobny kontur (np. otwor w blasze) = jedno przebicie
-            mLiczbaPrzebic = mLiczbaPrzebic + 1
+            ' zapamietujemy kontur do liczenia przebic
+            If dlugoscKonturu > 0.001 Then DodajKontur kontur
         End If
     Next i
 
@@ -326,6 +353,110 @@ End Function
 
 
 '==================================================================
+'  PRZEBICIA
+'  Zamkniety kontur = 1 przebicie. Otwarte kawalki sa zapamietywane
+'  i na koncu laczone, jesli ich konce sie stykaja.
+'==================================================================
+Private Sub DodajKontur(ByVal kontur As SubPath)
+    Dim n As Long, i As Long, nowyRozmiar As Long
+    Dim x1 As Double, y1 As Double, x2 As Double, y2 As Double
+
+    n = kontur.Nodes.Count
+    x1 = kontur.Nodes(1).PositionX
+    y1 = kontur.Nodes(1).PositionY
+    x2 = kontur.Nodes(n).PositionX
+    y2 = kontur.Nodes(n).PositionY
+
+    ' kontur zamkniety (albo konce prawie w tym samym miejscu)
+    If kontur.Closed Or Odleglosc(x1, y1, x2, y2) < TOLERANCJA_LACZENIA_MM Then
+        mLiczbaZamknietych = mLiczbaZamknietych + 1
+        Exit Sub
+    End If
+
+    ' otwarty kawalek - powiekszamy tablice, jesli trzeba
+    If mOtwarteN > UBound(mRodzic) Then
+        nowyRozmiar = 2 * (UBound(mRodzic) + 1) - 1
+        ReDim Preserve mStartX(0 To nowyRozmiar)
+        ReDim Preserve mStartY(0 To nowyRozmiar)
+        ReDim Preserve mKoniecX(0 To nowyRozmiar)
+        ReDim Preserve mKoniecY(0 To nowyRozmiar)
+        ReDim Preserve mRodzic(0 To nowyRozmiar)
+    End If
+
+    i = mOtwarteN
+    mStartX(i) = x1: mStartY(i) = y1
+    mKoniecX(i) = x2: mKoniecY(i) = y2
+    mRodzic(i) = i
+    mOtwarteN = mOtwarteN + 1
+
+    DodajKoniec i, 0, x1, y1
+    DodajKoniec i, 1, x2, y2
+End Sub
+
+' Szuka w poblizu innych koncow i laczy kawalki, ktore sie stykaja
+Private Sub DodajKoniec(ByVal i As Long, ByVal ktoryKoniec As Long, ByVal x As Double, ByVal y As Double)
+    Dim gx As Long, gy As Long, dx As Long, dy As Long
+    Dim klucz As String
+    Dim lista As Collection
+    Dim punkt As Variant
+    Dim j As Long
+    Dim px As Double, py As Double
+
+    gx = Int(x / TOLERANCJA_LACZENIA_MM)
+    gy = Int(y / TOLERANCJA_LACZENIA_MM)
+
+    For dx = -1 To 1
+        For dy = -1 To 1
+            klucz = CStr(gx + dx) & ":" & CStr(gy + dy)
+            If mSiatka.Exists(klucz) Then
+                Set lista = mSiatka(klucz)
+                For Each punkt In lista
+                    j = punkt \ 2
+                    If (punkt Mod 2) = 0 Then
+                        px = mStartX(j): py = mStartY(j)
+                    Else
+                        px = mKoniecX(j): py = mKoniecY(j)
+                    End If
+                    If Odleglosc(x, y, px, py) < TOLERANCJA_LACZENIA_MM Then Polacz i, j
+                Next punkt
+            End If
+        Next dy
+    Next dx
+
+    klucz = CStr(gx) & ":" & CStr(gy)
+    If Not mSiatka.Exists(klucz) Then mSiatka.Add klucz, New Collection
+    mSiatka(klucz).Add 2 * i + ktoryKoniec
+End Sub
+
+Private Function Korzen(ByVal i As Long) As Long
+    Do While mRodzic(i) <> i
+        mRodzic(i) = mRodzic(mRodzic(i))
+        i = mRodzic(i)
+    Loop
+    Korzen = i
+End Function
+
+Private Sub Polacz(ByVal a As Long, ByVal b As Long)
+    a = Korzen(a)
+    b = Korzen(b)
+    If a <> b Then mRodzic(a) = b
+End Sub
+
+Private Function Odleglosc(ByVal x1 As Double, ByVal y1 As Double, ByVal x2 As Double, ByVal y2 As Double) As Double
+    Odleglosc = Sqr((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1))
+End Function
+
+' Liczba przebic = zamkniete kontury + grupy polaczonych otwartych kawalkow
+Private Function PoliczPrzebicia() As Long
+    Dim i As Long, wynik As Long
+    wynik = mLiczbaZamknietych
+    For i = 0 To mOtwarteN - 1
+        If Korzen(i) = i Then wynik = wynik + 1
+    Next i
+    PoliczPrzebicia = wynik
+End Function
+
+'==================================================================
 '  Okienko z wynikiem
 '==================================================================
 Private Sub PokazWynik(ByVal sumaMm As Double, ByVal zakres As String)
@@ -333,7 +464,9 @@ Private Sub PokazWynik(ByVal sumaMm As Double, ByVal zakres As String)
 
     tresc = "Zakres: " & zakres & vbCr & _
             "Policzone obiekty: " & mLiczbaObiektow & vbCr & vbCr & _
-            "Liczba przebic (konturow): " & mLiczbaPrzebic & vbCr & vbCr & _
+            "Liczba przebic (konturow): " & mLiczbaPrzebic & vbCr & _
+            "  zamkniete kontury: " & mLiczbaZamknietych & _
+            ", otwarte kawalki linii: " & mOtwarteN & vbCr & vbCr & _
             "Laczna dlugosc ciecia:" & vbCr & _
             "     " & Format(sumaMm, "#,##0.00") & " mm" & vbCr & _
             "     " & Format(sumaMm / 10, "#,##0.00") & " cm" & vbCr & _
